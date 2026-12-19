@@ -1,3 +1,6 @@
+import 'dart:async';
+import 'dart:math';
+
 import 'package:google_mobile_ads/google_mobile_ads.dart';
 import '../constants/app_constants.dart';
 
@@ -5,6 +8,26 @@ import '../constants/app_constants.dart';
 class AdService {
   InterstitialAd? _interstitial;
   RewardedAd? _rewarded;
+
+  // Loaded ads expire server-side (interstitial ~1h, rewarded ~3h+); showing
+  // an expired one fails, so treat them as stale a little before that.
+  static const _interstitialTtl = Duration(minutes: 50);
+  static const _rewardedTtl = Duration(hours: 2);
+  static const _maxRetries = 6;
+
+  DateTime? _interstitialLoadedAt;
+  DateTime? _rewardedLoadedAt;
+  bool _interstitialLoading = false;
+  bool _rewardedLoading = false;
+  int _interstitialAttempts = 0;
+  int _rewardedAttempts = 0;
+
+  /// Exponential backoff: 2s, 4s, 8s ... capped at 60s.
+  Duration _backoff(int attempt) =>
+      Duration(seconds: min(60, pow(2, attempt).toInt()));
+
+  bool _fresh(DateTime? loadedAt, Duration ttl) =>
+      loadedAt != null && DateTime.now().difference(loadedAt) < ttl;
 
   Future<void> init() => MobileAds.instance.initialize().then((_) {});
 
@@ -30,35 +53,78 @@ class AdService {
     )..load();
   }
 
-  BannerAd createBannerAd({required void Function() onLoaded}) {
+  /// Resolves an anchored adaptive banner size for [width] (dp), which gets
+  /// better fill/eCPM than the fixed 320x50. Falls back to [AdSize.banner].
+  Future<AdSize> adaptiveBannerSize(int width) async {
+    final size =
+        await AdSize.getCurrentOrientationAnchoredAdaptiveBannerAdSize(width);
+    return size ?? AdSize.banner;
+  }
+
+  /// Callers own the returned [BannerAd]. On failure the ad is disposed
+  /// here and [onFailed] fires so the caller can retry.
+  BannerAd createBannerAd({
+    required AdSize size,
+    required void Function() onLoaded,
+    required void Function() onFailed,
+  }) {
     return BannerAd(
       adUnitId: AppConstants.admobBannerId,
-      size: AdSize.banner,
+      size: size,
       request: const AdRequest(),
-      listener: BannerAdListener(onAdLoaded: (_) => onLoaded()),
+      listener: BannerAdListener(
+        onAdLoaded: (_) => onLoaded(),
+        onAdFailedToLoad: (ad, _) {
+          ad.dispose();
+          onFailed();
+        },
+      ),
     )..load();
   }
 
   void loadInterstitial() {
+    if (_interstitialLoading) return;
+    if (_interstitial != null && _fresh(_interstitialLoadedAt, _interstitialTtl)) {
+      return;
+    }
+    _interstitial?.dispose();
+    _interstitial = null;
+    _interstitialLoading = true;
     InterstitialAd.load(
       adUnitId: AppConstants.admobInterstitialId,
       request: const AdRequest(),
       adLoadCallback: InterstitialAdLoadCallback(
-        onAdLoaded: (ad) => _interstitial = ad,
-        onAdFailedToLoad: (_) => _interstitial = null,
+        onAdLoaded: (ad) {
+          _interstitial = ad;
+          _interstitialLoadedAt = DateTime.now();
+          _interstitialLoading = false;
+          _interstitialAttempts = 0;
+        },
+        onAdFailedToLoad: (_) {
+          _interstitial = null;
+          _interstitialLoading = false;
+          if (_interstitialAttempts < _maxRetries) {
+            final delay = _backoff(++_interstitialAttempts);
+            Timer(delay, loadInterstitial);
+          }
+        },
       ),
     );
   }
+
+  bool get _interstitialReady =>
+      _interstitial != null && _fresh(_interstitialLoadedAt, _interstitialTtl);
 
   /// Shows the preloaded interstitial, if any. [onAdClosed] fires once the
   /// ad is dismissed or fails to show — pass it when the caller needs to
   /// wait for the ad to close before proceeding (e.g. navigating).
   void showInterstitialIfReady({void Function()? onAdClosed}) {
-    final ad = _interstitial;
-    if (ad == null) {
+    if (!_interstitialReady) {
+      loadInterstitial(); // refresh stale / missing ad for next time
       onAdClosed?.call();
       return;
     }
+    final ad = _interstitial!;
     _interstitial = null;
     ad.fullScreenContentCallback = FullScreenContentCallback(
       onAdDismissedFullScreenContent: (a) {
@@ -92,7 +158,7 @@ class AdService {
     int everyNTaps = 5,
   }) {
     _quickFeatureTaps++;
-    if (_quickFeatureTaps % everyNTaps != 0 || _interstitial == null) {
+    if (_quickFeatureTaps % everyNTaps != 0 || !_interstitialReady) {
       return false;
     }
     showInterstitialIfReady(onAdClosed: onAdClosed);
@@ -100,12 +166,29 @@ class AdService {
   }
 
   void loadRewarded() {
+    if (_rewardedLoading) return;
+    if (_rewarded != null && _fresh(_rewardedLoadedAt, _rewardedTtl)) return;
+    _rewarded?.dispose();
+    _rewarded = null;
+    _rewardedLoading = true;
     RewardedAd.load(
       adUnitId: AppConstants.admobRewardedId,
       request: const AdRequest(),
       rewardedAdLoadCallback: RewardedAdLoadCallback(
-        onAdLoaded: (ad) => _rewarded = ad,
-        onAdFailedToLoad: (_) => _rewarded = null,
+        onAdLoaded: (ad) {
+          _rewarded = ad;
+          _rewardedLoadedAt = DateTime.now();
+          _rewardedLoading = false;
+          _rewardedAttempts = 0;
+        },
+        onAdFailedToLoad: (_) {
+          _rewarded = null;
+          _rewardedLoading = false;
+          if (_rewardedAttempts < _maxRetries) {
+            final delay = _backoff(++_rewardedAttempts);
+            Timer(delay, loadRewarded);
+          }
+        },
       ),
     );
   }
@@ -121,8 +204,11 @@ class AdService {
     required void Function() onReward,
     void Function()? onAdClosed,
   }) {
-    final ad = _rewarded;
-    if (ad == null) return false;
+    if (_rewarded == null || !_fresh(_rewardedLoadedAt, _rewardedTtl)) {
+      loadRewarded(); // refresh stale / missing ad for next time
+      return false;
+    }
+    final ad = _rewarded!;
     _rewarded = null;
     ad.fullScreenContentCallback = FullScreenContentCallback(
       onAdDismissedFullScreenContent: (a) {
